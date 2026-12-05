@@ -35,3 +35,13 @@ npm run dev
 - Requires `OPENAI_API_KEY`
 - Domain is networking-only for now
 - No shared monorepo workspace config yet — treat as an independent Next app until you hoist deps
+
+## ClassSync bridge
+
+The lab remains an independent application. Run it on port 3001 alongside
+ClassSync on port 3000. Set `NEXT_PUBLIC_CLASSSYNC_ORIGIN` in the lab for a
+different ClassSync web origin, and configure `NEXT_PUBLIC_PDR_LAB_URL` in
+the main app to point at the lab. The lab opens in a separate tab and accepts the launch context only from
+its configured ClassSync origin. ClassSync fetches authorized excerpts before
+handing them to the lab. The lab uses those excerpts as reference data for its
+own chat requests. It keeps conversations in the current browser tab.

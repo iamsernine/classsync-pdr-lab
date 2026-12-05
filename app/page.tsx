@@ -5,12 +5,8 @@ import { TopologyDiagram } from "@/components/network/TopologyDiagram";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { readClassSyncContext, type ClassSyncContext } from "@/lib/classsync-context";
 import { useLiveEvidence } from "@/hooks/useLiveEvidence";
-import {
-  extractNetworkActions,
-  summarizeTopologyForPrompt,
-} from "@/lib/network/actions";
-import { autoLayout } from "@/lib/network/layout";
 import { stripScenarioActions } from "@/lib/network/scenario/parse";
 import {
   extractSceneStateFromMessage,
@@ -22,14 +18,6 @@ import { useChat } from "@ai-sdk/react";
 import { DefaultChatTransport } from "ai";
 import { Loader2, Send, ShieldCheck, Trash2 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-
-const TOPIC_PROMPTS = [
-  "Use PDR to teach me VLANs. My level is beginner. I have 15 minutes.",
-  "Start a PDR session in networking. Exploratory mode.",
-  "/hint",
-  "/reveal",
-  "/state",
-];
 
 const CHAT_MIN = 360;
 const CHAT_MAX = 720;
@@ -55,36 +43,61 @@ function topologySignature(topology: TopologyState): string {
   });
 }
 
-function syncFromAssistantParts(
-  parts: Array<{ type: string; output?: unknown }>,
-  setTopology: (t: TopologyState) => void,
-  topologyRef: React.MutableRefObject<TopologyState>,
-  applyEvidence: (e: EvidenceToolAction) => void,
-  lastSigRef: React.MutableRefObject<string>,
-  lastEvidenceRef: React.MutableRefObject<string>
-) {
-  const extracted = extractSceneStateFromMessage(parts);
-  if (extracted.topology && extracted.topology.devices.length > 0) {
-    const sig = topologySignature(extracted.topology);
-    if (sig !== lastSigRef.current) {
-      lastSigRef.current = sig;
-      topologyRef.current = extracted.topology;
-      setTopology(extracted.topology);
-    }
-  }
-  if (extracted.evidence) {
-    const evSig = JSON.stringify(extracted.evidence);
-    if (evSig !== lastEvidenceRef.current) {
-      lastEvidenceRef.current = evSig;
-      applyEvidence(extracted.evidence);
-    }
-  }
-}
-
 export default function Page() {
+  const [classSyncContext, setClassSyncContext] = useState<ClassSyncContext>();
+  const [launchStatus, setLaunchStatus] = useState<"idle" | "connecting" | "unavailable">("idle");
+  const contextRef = useRef<ClassSyncContext>(undefined);
+
+  useEffect(() => {
+    const launchId = new URLSearchParams(window.location.hash.slice(1)).get("classsync_launch");
+    if (!launchId) return;
+    const opener: Window | null = window.opener;
+    if (!opener) {
+      setLaunchStatus("unavailable");
+      return;
+    }
+    const origin = process.env.NEXT_PUBLIC_CLASSSYNC_ORIGIN || "http://localhost:3000";
+
+    function ready() {
+      opener?.postMessage({ type: "classsync:pdr-ready", launchId }, origin);
+    }
+
+    function receive(event: MessageEvent) {
+      if (event.source !== opener || event.origin !== origin
+        || event.data?.type !== "classsync:pdr-context" || event.data.launchId !== launchId) return;
+      const context = readClassSyncContext(event.data.context);
+      if (!context) return;
+      contextRef.current = context;
+      setClassSyncContext(context);
+      setLaunchStatus("idle");
+      opener?.postMessage({ type: "classsync:pdr-connected", launchId }, origin);
+      window.opener = null;
+      window.history.replaceState(window.history.state, "", window.location.pathname + window.location.search);
+      cleanUp();
+    }
+
+    function cleanUp() {
+      window.removeEventListener("message", receive);
+      window.clearInterval(retry);
+      window.clearTimeout(timeout);
+    }
+
+    setLaunchStatus("connecting");
+    window.addEventListener("message", receive);
+    const retry = window.setInterval(ready, 500);
+    const timeout = window.setTimeout(() => {
+      setLaunchStatus("unavailable");
+      window.opener = null;
+      cleanUp();
+    }, 15_000);
+    ready();
+    return cleanUp;
+  }, []);
+
   const [topology, setTopology] = useState<TopologyState>(() => emptyTopology());
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
-  const [actionErrors, setActionErrors] = useState<string[]>([]);
+  const [draft, setDraft] = useState("");
+  const chatScroll = useRef<HTMLDivElement>(null);
   const [chatWidth, setChatWidth] = useState(CHAT_DEFAULT);
   const topologyRef = useRef(topology);
   topologyRef.current = topology;
@@ -108,104 +121,43 @@ export default function Page() {
             id,
             messages,
             topology: topologyRef.current,
-            topologySnapshot: summarizeTopologyForPrompt(topologyRef.current),
             activePack: "networking",
+            classSyncContext: contextRef.current,
           },
         }),
       }),
     []
   );
 
-  const { messages, sendMessage, status, setMessages } = useChat({
-    transport,
-    onFinish: ({ message }) => {
-      try {
-        const meta = message.metadata as
-          | { topology?: TopologyState; evidence?: EvidenceToolAction | null }
-          | undefined;
-        if (meta?.topology && meta.topology.devices.length > 0) {
-          const sig = topologySignature(meta.topology);
-          if (sig !== lastTopologySigRef.current) {
-            lastTopologySigRef.current = sig;
-            topologyRef.current = meta.topology;
-            setTopology(meta.topology);
-          }
-        }
-        if (meta?.evidence) {
-          const evSig = JSON.stringify(meta.evidence);
-          if (evSig !== lastEvidenceSigRef.current) {
-            lastEvidenceSigRef.current = evSig;
-            applyEvidence(meta.evidence);
-          }
-        }
-
-        syncFromAssistantParts(
-          message.parts as Array<{ type: string; output?: unknown }>,
-          setTopology,
-          topologyRef,
-          applyEvidence,
-          lastTopologySigRef,
-          lastEvidenceSigRef
-        );
-
-        const content =
-          message.parts.find((part) => part.type === "text")?.text || "";
-        const { actions, errors } = extractNetworkActions(content);
-        if (errors.length) setActionErrors((prev) => [...prev, ...errors]);
-        if (actions.length) {
-          const { topology: next, results } = applyActions(
-            topologyRef.current,
-            actions
-          );
-          const applyErrors = results
-            .filter((r) => !r.ok)
-            .map((r) => r.error || "Action failed");
-          if (applyErrors.length) {
-            setActionErrors((prev) => [...prev, ...applyErrors]);
-          }
-          const laid = autoLayout(next, "networking");
-          const sig = topologySignature(laid);
-          lastTopologySigRef.current = sig;
-          topologyRef.current = laid;
-          setTopology(laid);
-        }
-      } catch {
-        // ignore
-      }
-    },
-  });
+  const { messages, sendMessage, regenerate, status, error } = useChat({ transport });
 
   useEffect(() => {
-    const last = [...messages].reverse().find((m) => m.role === "assistant");
-    if (!last) return;
-    syncFromAssistantParts(
-      last.parts as Array<{ type: string; output?: unknown }>,
-      setTopology,
-      topologyRef,
-      applyEvidence,
-      lastTopologySigRef,
-      lastEvidenceSigRef
-    );
-
-    const meta = last.metadata as
+    const latest = messages.at(-1);
+    if (latest?.role !== "assistant") return;
+    const updates = extractSceneStateFromMessage(latest.parts);
+    const final = latest.metadata as
       | { topology?: TopologyState; evidence?: EvidenceToolAction | null }
       | undefined;
-    if (meta?.topology && meta.topology.devices.length > 0) {
-      const sig = topologySignature(meta.topology);
-      if (sig !== lastTopologySigRef.current) {
-        lastTopologySigRef.current = sig;
-        topologyRef.current = meta.topology;
-        setTopology(meta.topology);
+    const nextTopology = final?.topology ?? updates.topology;
+    if (nextTopology) {
+      const signature = topologySignature(nextTopology);
+      if (signature !== lastTopologySigRef.current) {
+        lastTopologySigRef.current = signature;
+        topologyRef.current = nextTopology;
+        setTopology(nextTopology);
       }
     }
-    if (meta?.evidence) {
-      const evSig = JSON.stringify(meta.evidence);
-      if (evSig !== lastEvidenceSigRef.current) {
-        lastEvidenceSigRef.current = evSig;
-        applyEvidence(meta.evidence);
+
+    const nextEvidence = final?.evidence ?? updates.evidence;
+    if (nextEvidence !== undefined) {
+      const signature = JSON.stringify(nextEvidence);
+      if (signature !== lastEvidenceSigRef.current) {
+        lastEvidenceSigRef.current = signature;
+        if (nextEvidence) applyEvidence(nextEvidence);
+        else clearEvidence();
       }
     }
-  }, [messages, applyEvidence]);
+  }, [messages, applyEvidence, clearEvidence]);
 
   useEffect(() => {
     const onMove = (e: PointerEvent) => {
@@ -230,21 +182,17 @@ export default function Page() {
     };
   }, []);
 
-  const startUserTurn = (text: string) => {
-    const trimmed = text.trim();
-    if (!trimmed) return;
-    setActionErrors([]);
-    sendMessage({ text: trimmed });
-  };
+  useEffect(() => {
+    const box = chatScroll.current;
+    if (box) box.scrollTop = box.scrollHeight;
+  }, [messages, status]);
 
-  const handleSubmit = (e: React.FormEvent<HTMLFormElement>) => {
-    e.preventDefault();
-    const formData = new FormData(e.currentTarget);
-    const message = formData.get("message") as string;
-    if (message.trim()) {
-      startUserTurn(message);
-      (e.target as HTMLFormElement).reset();
-    }
+  const handleSubmit = (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const text = draft.trim();
+    if (!text || launchStatus === "connecting" || status === "submitted" || status === "streaming") return;
+    setDraft("");
+    void sendMessage({ text });
   };
 
   const clearScene = () => {
@@ -253,7 +201,6 @@ export default function Page() {
     lastEvidenceSigRef.current = "";
     setTopology(emptyTopology());
     setSelectedDeviceId(null);
-    setActionErrors([]);
   };
 
   const moveDevice = (deviceId: string, position: [number, number, number]) => {
@@ -268,18 +215,26 @@ export default function Page() {
   };
 
   const busy = status === "submitted" || status === "streaming";
+  const canDraw = status === "ready" && messages.at(-1)?.role === "assistant" && topology.devices.length === 0;
 
   return (
-    <div className="flex h-screen bg-[#050B14]">
-      <div className="relative min-w-0 flex-1">
-        <TopologyDiagram
-          topology={topology}
-          selectedDeviceId={selectedDeviceId}
-          onSelectDevice={setSelectedDeviceId}
-          onMoveDevice={moveDevice}
-          activeStep={evidenceStep}
-          packetProgress={evidenceProgress}
-        />
+    <div className="flex h-dvh flex-col bg-[#050B14] md:flex-row">
+      <div className="relative min-h-32 min-w-0 flex-1">
+        <div className="absolute inset-0">
+          <TopologyDiagram
+            topology={topology}
+            selectedDeviceId={selectedDeviceId}
+            onSelectDevice={setSelectedDeviceId}
+            onMoveDevice={moveDevice}
+            activeStep={evidenceStep}
+            packetProgress={evidenceProgress}
+          />
+        </div>
+        {canDraw && <div className="absolute right-4 top-4">
+          <Button size="sm" onClick={() => void regenerate({ body: { forceScenario: true } })}>
+            Draw diagram
+          </Button>
+        </div>}
         <div className="pointer-events-none absolute bottom-4 left-4 rounded-md border border-sky-900/50 bg-[#07111F]/80 px-3 py-1.5 text-xs text-sky-200/70">
           {topology.devices.length} devices · {topology.links.length} links
         </div>
@@ -289,7 +244,7 @@ export default function Page() {
         role="separator"
         aria-orientation="vertical"
         aria-label="Resize chat"
-        className="group relative z-10 w-1.5 shrink-0 cursor-col-resize bg-sky-950/40 hover:bg-sky-500/40"
+        className="group relative z-10 hidden w-1.5 shrink-0 md:block cursor-col-resize bg-sky-950/40 hover:bg-sky-500/40"
         onPointerDown={(e) => {
           dragRef.current = { startX: e.clientX, startWidth: chatWidth };
           document.body.style.cursor = "col-resize";
@@ -300,8 +255,8 @@ export default function Page() {
       </div>
 
       <div
-        className="flex shrink-0 flex-col border-l border-sky-900/40 bg-background"
-        style={{ width: chatWidth }}
+        className="flex h-[65dvh] w-full shrink-0 flex-col border-l border-sky-900/40 bg-background md:h-full md:w-[var(--chat-width)]"
+        style={{ "--chat-width": `${chatWidth}px` } as React.CSSProperties}
       >
         <div className="border-b px-4 py-3">
           <div className="flex items-center justify-between gap-2">
@@ -320,15 +275,21 @@ export default function Page() {
               Clear
             </Button>
           </div>
+          {launchStatus === "connecting" && <p role="status" className="mt-1 text-xs text-muted-foreground">Connecting to ClassSync…</p>}
+          {launchStatus === "unavailable" && <p role="status" className="mt-1 text-xs text-muted-foreground">
+            ClassSync context is unavailable. Reopen the lab from the class or lecture to use its sources.
+          </p>}
+          {classSyncContext && <p className="mt-1 truncate text-xs text-muted-foreground">
+            ClassSync · {classSyncContext.title} · {classSyncContext.excerpts.length} source excerpts
+          </p>}
         </div>
 
-        <div className="flex-1 space-y-3 overflow-y-auto p-4">
+        <div ref={chatScroll} className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4">
           {messages.length === 0 && !busy && (
             <p className="text-sm text-muted-foreground">
-              Start a PDR session: name a networking topic. I&apos;ll frame a
-              realistic problem on the canvas, wait for your invention, then
-              challenge meaningful weaknesses. Use /hint, /reveal, /state
-              anytime.
+              {classSyncContext
+                ? "Ask about a networking concept from this class or lecture."
+                : "Ask about a networking concept to start practicing."}
             </p>
           )}
 
@@ -377,51 +338,25 @@ export default function Page() {
             </div>
           )}
 
-          {actionErrors.length > 0 && (
-            <ul className="space-y-1 text-xs text-amber-600">
-              {actionErrors.slice(0, 3).map((err, i) => (
-                <li key={i}>{err}</li>
-              ))}
-            </ul>
-          )}
+
         </div>
 
-        <div className="border-t p-4">
+        <div className="shrink-0 border-t p-4">
+          {error && <p role="alert" className="mb-2 text-sm text-destructive">{error.message}</p>}
           <form onSubmit={handleSubmit} className="flex gap-2">
             <Input
               name="message"
-              placeholder="Use PDR to teach me…"
-              disabled={busy}
+              aria-label="Message"
+              placeholder="Type your message…"
+              value={draft}
+              onChange={(event) => setDraft(event.target.value)}
               className="flex-1"
             />
-            <Button type="submit" disabled={busy} size="icon">
-              <Send className="h-4 w-4" />
+            <Button type="submit" disabled={busy || launchStatus === "connecting" || !draft.trim()} aria-label="Send message">
+              <Send aria-hidden="true" className="h-4 w-4" />
+              Send
             </Button>
           </form>
-          <div className="mt-2 flex flex-wrap gap-1">
-            {TOPIC_PROMPTS.map((suggestion) => (
-              <Button
-                key={suggestion}
-                variant="outline"
-                size="sm"
-                className="bg-transparent text-xs"
-                onClick={() => startUserTurn(suggestion)}
-                disabled={busy}
-              >
-                {suggestion}
-              </Button>
-            ))}
-            {messages.length > 0 && (
-              <Button
-                variant="ghost"
-                size="sm"
-                className="text-xs"
-                onClick={() => setMessages([])}
-              >
-                Reset
-              </Button>
-            )}
-          </div>
         </div>
       </div>
     </div>
