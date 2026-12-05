@@ -87,6 +87,58 @@ export function createSceneTools(session: SceneSession) {
       : z.string();
 
   return {
+    build_scenario: tool({
+      description: "Build the complete starting topology for a new practice scenario in one call. Use neutral device titles that do not reveal the lesson's answer.",
+      inputSchema: z.object({
+        devices: z.array(z.object({
+          id: z.string().min(1).max(40),
+          assetId: assetIdSchema,
+          title: z.string().min(1).max(60),
+        })).min(2).max(10),
+        links: z.array(z.object({
+          from: z.string(),
+          to: z.string(),
+        })).min(1).max(12),
+      }),
+      execute: async ({ devices, links }): Promise<SceneToolOutput> => {
+        const next: SceneSession = { ...session, topology: emptyTopology() };
+        const actions: NetworkAction[] = devices.map((device) => ({
+          action: "add_device",
+          assetId: device.assetId,
+          deviceId: device.id,
+          hostname: device.title,
+          label: device.title,
+        }));
+        const byId = new Map(devices.map((device) => [device.id, device]));
+        if (byId.size !== devices.length) return { ok: false, error: "Use unique device IDs." };
+        const used = new Set<string>();
+        const findPort = (id: string) => {
+          const asset = assets.find((entry) => entry.id === byId.get(id)?.assetId);
+          return asset?.ports.find((port) =>
+            (!port.media || port.media === "ethernet") && !used.has(`${id}:${port.id}`)
+          );
+        };
+        for (const link of links) {
+          const fromPort = findPort(link.from);
+          const toPort = findPort(link.to);
+          if (link.from === link.to || !fromPort || !toPort) {
+            return { ok: false, error: "Use distinct devices with an available Ethernet port for each link." };
+          }
+          used.add(`${link.from}:${fromPort.id}`);
+          used.add(`${link.to}:${toPort.id}`);
+          actions.push({
+            action: "connect_ports", fromDeviceId: link.from, fromPortId: fromPort.id,
+            toDeviceId: link.to, toPortId: toPort.id,
+          });
+        }
+        const result = applyAndStore(next, actions, "Scenario topology created.", { layout: true });
+        if (!result.ok) return result;
+        session.topology = next.topology;
+        session.evidence = { kind: "clear_evidence" };
+        return { ...result, evidence: session.evidence };
+      },
+    }),
+
     list_available_nodes: tool({
       description:
         "List the only nodes/assets you may place on the canvas for the active pack. Call once if unsure, then build the scene.",
@@ -453,7 +505,7 @@ export function extractSceneStateFromMessage(
   let evidence: EvidenceToolAction | null | undefined;
 
   for (const part of parts) {
-    if (!part.type.startsWith("tool-")) continue;
+    if (!part.type.startsWith("tool-") && part.type !== "dynamic-tool") continue;
     if (part.state && part.state !== "output-available" && part.state !== "result") {
       continue;
     }
